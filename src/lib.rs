@@ -10,6 +10,7 @@
 //! - `hash`     — Compute SHA-256 of an artifact
 //! - `sign`     — Create Ed25519 detached signature (private key provided)
 //! - `verify`   — Verify signature and/or hash
+//! - `check`    — Load a built artifact and check it against its descriptor
 //! - `list`     — List plugin artifacts in a local directory
 //! - `pack`     — Bundle descriptor + artifact + optional signature + optional
 //!   LICENSE into ZIP
@@ -119,6 +120,18 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Load a built artifact and check it against its descriptor
+    #[command(
+        disable_help_flag = true,
+        long_about = "Load a built native artifact and refuse it as the gateway's \
+                      packaged loader would: the descriptor's plugin id and \
+                      required_capabilities must equal the cdylib's.\n\n\
+                      Usage: mcpg plugin check --descriptor <plugin.yaml> <artifact>"
+    )]
+    Check {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Compute SHA-256 of an artifact
     #[command(
         disable_help_flag = true,
@@ -209,6 +222,7 @@ pub fn main() -> ExitCode {
         Cmd::Unpack { args } => (&["unpack"], args, cmd_unpack),
         Cmd::Sign { args } => (&["sign"], args, cmd_sign),
         Cmd::Verify { args } => (&["verify"], args, cmd_verify),
+        Cmd::Check { args } => (&["check"], args, cmd_check),
         Cmd::Hash { args } => (&["hash"], args, cmd_hash),
         Cmd::List { args } => (&["list"], args, cmd_list),
         Cmd::Push { args } => (&["push"], args, cmd_push),
@@ -1692,6 +1706,84 @@ fn format_age(mtime: std::time::SystemTime) -> String {
 // that). It's the shortest path from "I built a cdylib" to "I know the
 // FFI contract holds up."
 
+// ---------------------------------------------------------------------------
+// check — load a built artifact and compare it with its descriptor
+// ---------------------------------------------------------------------------
+
+fn cmd_check(args: &[String]) -> anyhow::Result<()> {
+    let mut descriptor_p: Option<PathBuf> = None;
+    let mut artifact: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--descriptor" | "-d" => {
+                descriptor_p =
+                    Some(PathBuf::from(args.get(i + 1).ok_or_else(|| {
+                        anyhow::anyhow!("--descriptor requires a path argument")
+                    })?));
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(anyhow::anyhow!("unknown flag: {flag}"));
+            }
+            path => {
+                if artifact.replace(PathBuf::from(path)).is_some() {
+                    return Err(anyhow::anyhow!("only one <artifact> is accepted"));
+                }
+                i += 1;
+            }
+        }
+    }
+    let usage = "usage: mcpg plugin check --descriptor <plugin.yaml> <artifact>";
+    let descriptor_p = descriptor_p.ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+    let artifact = artifact.ok_or_else(|| anyhow::anyhow!("{usage}"))?;
+
+    let descriptor = mcpg_plugin_host::load_descriptor(&descriptor_p)?;
+    let verify_opts = mcpg_plugin_host::native::NativeVerifyOptions {
+        expected_sha256: None,
+        trusted_public_keys: vec![],
+        policy: mcpg_plugin_host::SignaturePolicy::Disabled,
+        revocation_list: None,
+    };
+    let loaded = mcpg_plugin_host::native_loader::load_native_plugin(
+        &artifact,
+        &verify_opts,
+        mcpg_plugin_host::native_loader::FfiLimits::default(),
+    )
+    .map_err(|e| anyhow::anyhow!("load_native_plugin: {e}"))?;
+    check_against_descriptor(&descriptor, &loaded)?;
+    println!(
+        "{}: descriptor and cdylib agree ({} required capabilities)",
+        descriptor.id,
+        descriptor.required_capabilities.len()
+    );
+    Ok(())
+}
+
+/// The two checks the gateway's packaged loader makes before it registers a
+/// native plugin, so a tool that accepts an artifact never accepts one the
+/// gateway refuses.
+fn check_against_descriptor(
+    descriptor: &mcpg_plugin_protocol::PluginDescriptor,
+    loaded: &mcpg_plugin_host::native_loader::LoadedNativePlugin,
+) -> anyhow::Result<()> {
+    // The gateway compares each id with the same config ref, so it needs
+    // the two ids to be equal.
+    let registered_id = loaded.meta.manifest.id.as_str();
+    if descriptor.id != registered_id {
+        return Err(anyhow::anyhow!(
+            "descriptor id {:?} differs from the cdylib's plugin_id {:?}",
+            descriptor.id,
+            registered_id
+        ));
+    }
+    mcpg_plugin_host::cross_check_cdylib_capabilities(
+        &descriptor.id,
+        &descriptor.required_capabilities,
+        &loaded.required_capabilities,
+    )
+}
+
 fn cmd_test(args: &[String]) -> anyhow::Result<()> {
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
         print_test_usage();
@@ -1839,6 +1931,7 @@ fn cmd_test(args: &[String]) -> anyhow::Result<()> {
         mcpg_plugin_host::native_loader::FfiLimits::default(),
     )
     .map_err(|e| anyhow::anyhow!("load_native_plugin: {e}"))?;
+    check_against_descriptor(&descriptor, &loaded)?;
 
     println!("Plugin loaded:");
     println!("  id:            {}", loaded.meta.manifest.id);
