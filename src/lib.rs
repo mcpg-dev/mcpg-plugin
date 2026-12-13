@@ -1745,12 +1745,16 @@ fn cmd_check(args: &[String]) -> anyhow::Result<()> {
         policy: mcpg_plugin_host::SignaturePolicy::Disabled,
         revocation_list: None,
     };
-    let loaded = mcpg_plugin_host::native_loader::load_native_plugin(
-        &artifact,
-        &verify_opts,
-        mcpg_plugin_host::native_loader::FfiLimits::default(),
-    )
-    .map_err(|e| anyhow::anyhow!("load_native_plugin: {e}"))?;
+    // Left loaded until the process exits: dlclose of a cdylib that embeds a
+    // Go runtime (the tailscale shim) crashes the process.
+    let loaded = std::mem::ManuallyDrop::new(
+        mcpg_plugin_host::native_loader::load_native_plugin(
+            &artifact,
+            &verify_opts,
+            mcpg_plugin_host::native_loader::FfiLimits::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("load_native_plugin: {e}"))?,
+    );
     check_against_descriptor(&descriptor, &loaded)?;
     println!(
         "{}: descriptor and cdylib agree ({} required capabilities)",
